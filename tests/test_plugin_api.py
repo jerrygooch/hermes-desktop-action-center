@@ -87,7 +87,45 @@ def server(hermes_home, monkeypatch):
 def db(server, hermes_home):
     """Launch/own-profile SessionDB handle (sessions listed by /summary)."""
     handle = server._get_db()
-    yield handle
+    yield _test_db(handle)
+
+
+def _test_db(db):
+    """The legacy write verbs the fixtures use, over either storage API."""
+    return db if callable(getattr(db, "create_session", None)) else _PersistenceTestDb(db)
+
+
+class _PersistenceTestDb:
+    """Minimal legacy-shaped writer for Hermes 1.0's ``persistence_assembly`` handle."""
+
+    def __init__(self, db):
+        self._db = db
+
+    def create_session(self, key, source="cli", **kwargs):
+        from persistence.conversation.sessions import NewSession
+
+        return self._db.sessions.create(NewSession(session_id=key, source=source, **kwargs))
+
+    def set_session_title(self, key, title):
+        return self._db.sessions.set_title(key, title)
+
+    def get_session(self, key):
+        record = self._db.sessions.get(key)
+        return record.as_session_row() if record is not None else None
+
+    def get_meta(self, key):
+        return self._db.state_meta.get(key)
+
+    def set_meta(self, key, value):
+        return self._db.state_meta.set(key, value)
+
+    def list_meta_prefix(self, prefix):
+        return [(entry.key, entry.value) for entry in self._db.state_meta.list_prefix(prefix)]
+
+    def append_message(self, key, role, content, **kwargs):
+        from persistence.conversation.messages import NewMessage
+
+        self._db.messages.append(key, NewMessage(role=role, content=content, **kwargs))
 
 
 def _new_key(tag="inx"):
@@ -150,7 +188,10 @@ def _save_heartbeat(key, **overrides):
 def _queue_approval(server, key, *, command="rm -rf /tmp/secret-value-abc", description="run removal", **extra):
     """One pending approval in the REAL queue-entry shape (the /respond path pops
     the entry and commits its outcome, so the fixture must carry event/result)."""
-    from tools.approval_gateway_wait import _ApprovalEntry
+    try:
+        from approval.gateway_wait import _ApprovalEntry
+    except ImportError:  # Hermes before 1.0
+        from tools.approval_gateway_wait import _ApprovalEntry
 
     data = {
         "request_id": f"rid-{uuid.uuid4().hex[:8]}",
@@ -721,7 +762,10 @@ class TestSummary:
         assert out["items"][0]["expired_request_count"] == 0  # unknown ≠ fabricated count
 
     def test_deny_list_matches_canonical_listing_sources(self):
-        from hermes_state_sessions import INTERNAL_LISTING_SOURCES
+        try:
+            from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+        except ImportError:
+            from hermes_state_sessions import INTERNAL_LISTING_SOURCES
 
         assert plugin_api._deny_sources() == frozenset(INTERNAL_LISTING_SOURCES)
         assert "oneshot" in plugin_api._deny_sources()
@@ -962,12 +1006,10 @@ class TestDetails:
         assert text.endswith("…")
 
     def test_context_read_failure_is_named(self, server, db, monkeypatch):
-        from hermes_state import SessionDB
-
-        def boom(self, *args, **kwargs):
+        def boom(*args, **kwargs):
             raise RuntimeError("super-secret-internal-XYZ")
 
-        monkeypatch.setattr(SessionDB, "get_messages", boom)
+        monkeypatch.setattr(plugin_api, "_messages", boom)
         key = _create_row(db, _new_key())
         _open_session(server, key)
         result = plugin_api.action_center_details(session_key=key)
@@ -1176,7 +1218,7 @@ class TestExpiredRequests:
                                                      "timeout")
         _open_session(server, key, profile_home=str(profile_home))
         with server._profile_db({"profile": profile_name}, writer=True) as pdb:
-            pdb.create_session(key, source="cli")  # the human-facing row the gate requires
+            _test_db(pdb).create_session(key, source="cli")  # the human-facing row the gate requires
         monkeypatch.setitem(server._methods, "prompt.submit",
                             lambda rid, params: {"result": {"status": "queued"}})
         result = plugin_api.action_center_redo(
@@ -1184,7 +1226,7 @@ class TestExpiredRequests:
         assert result["redone"] is True and result["record_cleared"] is True
         with server._profile_db({"profile": profile_name}, writer=True) as pdb:
             assert plugin_api.load_expired_requests(pdb, key) == []
-            assert pdb.get_session(key) is not None  # the human-facing row gate held
+            assert _test_db(pdb).get_session(key) is not None  # the human-facing row gate held
 
     def test_redo_submission_output_is_not_echoed(self, server, db, monkeypatch):
         """Only the enqueue verdict is reported; the submit envelope's own fields are not."""
@@ -1973,7 +2015,7 @@ class TestRestContract:
             assert plugin_api.record_expired_request(pdb, key,
                                                      {"request_id": "exp-prof", "command": "cmd-x"},
                                                      "timeout")
-            pdb.create_session(key, source="cli")  # the human-facing row the gate requires
+            _test_db(pdb).create_session(key, source="cli")  # the human-facing row the gate requires
         response = client.post("/api/plugins/action-center/dismiss",
                                json={"request_id": "exp-prof", "session_key": key, "profile": profile_name})
         assert response.status_code == 200
