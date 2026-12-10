@@ -50,7 +50,11 @@ export const useQuery = ({ queryKey }) => {
 export const useMutation = options => ({ mutate() {}, ...options })
 
 export const haptic = () => {}
-export const icons = new Proxy({}, { get: () => function IconStub() { return null } })
+const IconStub = () => null
+export const icons = Object.freeze({
+  MessageQuestion: IconStub,
+  RefreshCw: IconStub
+})
 
 export const host = {
   state: {

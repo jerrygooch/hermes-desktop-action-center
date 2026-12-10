@@ -22,6 +22,7 @@ class ReleasePackageTests(unittest.TestCase):
     def fixture(self, root):
         files = {
             'README.md': '# Action Center\n', 'LICENSE': 'MIT\n',
+            'plugin.yaml': 'name: action-center\nversion: 0.1.0\ndescription: Action Center\n',
             'dashboard/manifest.json': json.dumps({'name': 'action-center', 'version': '0.1.0', 'api': 'plugin_api.py'}),
             'dashboard/plugin_api.py': 'router = None\n',
             'desktop/plugin.js': "export default { id: 'action-center', defaultEnabled: false };\n",

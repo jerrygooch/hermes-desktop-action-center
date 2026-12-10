@@ -18,13 +18,14 @@ Answer approvals and questions, inspect recent context, and pause or resume auto
 
 `hermes://plugin/install?repo=jerrygooch/hermes-desktop-action-center&enable=1`
 
-The installer places the desktop half. The backend half is always a manual copy, because its Python runs only when the plugin is listed in the home's `plugins.enabled` allow-list.
+The installer places the desktop half. The backend half is a manual copy (or install the unified package through the Hermes 1.0 plugin CLI; `plugin.yaml` is the package identity the CLI and `hermes plugins validate` read), because its Python runs only when the plugin is listed in the home's `plugins.enabled` allow-list.
 
 **Both halves, manual.** Choose the Hermes home belonging to the desktop/backend you intend to extend, then copy these files from a clone of the repository:
 
 ```text
 Archive                                 Destination below HERMES_HOME
 -------------------------------------   --------------------------------------------
+action-center/plugin.yaml                plugins/action-center/plugin.yaml
 action-center/desktop/plugin.js          desktop-plugins/action-center/plugin.js
 action-center/dashboard/manifest.json    plugins/action-center/dashboard/manifest.json
 action-center/dashboard/plugin_api.py    plugins/action-center/dashboard/plugin_api.py
@@ -48,7 +49,7 @@ Compatible records already persisted by a supporting gateway remain usable. Stor
 
 ## Compatibility and verification
 
-Version 0.1.0 was tested on Windows with a packaged Hermes Desktop test build and both the unpatched baseline backend and the feature-reference checkout. See `RELEASE.md` for exact revisions, commands, results and test boundaries. Installing into a daily home remains a separate, deliberate step.
+Version 0.1.0 was tested on Windows with a packaged Hermes Desktop test build and both the unpatched baseline backend and the feature-reference checkout. This checkout was also audited against the official Hermes Agent/Desktop `v1.0.0` release on Windows (Python 3.14.9, Node 26.12.1); see `RELEASE.md` for exact revisions, commands, results and test boundaries. Installing into a daily home remains a separate, deliberate step.
 
 The UI imports only `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`. Its API calls stay under `/api/plugins/action-center/`. Optional desktop host APIs are feature-detected. Backend internals are imported lazily; missing capabilities produce visible errors or coverage warnings.
 
@@ -68,7 +69,7 @@ python -m pytest -p no:cacheprovider /absolute/path/to/action-center/tests/test_
 
 Set `PYTHONDONTWRITEBYTECODE=1` when verifying read-only checkouts. The smoke harness rebuilds its synthetic SDK/React modules from tracked stubs; no npm install is required. `tests/live/README.md` documents the packaged-app acceptance runner and its isolated, credential-free fixtures.
 
-The package builder includes only the three plugin files listed above, README/LICENSE, and a SHA-256 inventory. Test plugins, local receipts, credentials and Git metadata are excluded. Packaging alone does not imply test acceptance.
+The package builder includes only the four plugin files listed above, README/LICENSE, and a SHA-256 inventory. Test plugins, local receipts, credentials and Git metadata are excluded. Packaging alone does not imply test acceptance.
 
 ## License
 

@@ -1768,7 +1768,7 @@ export default {
         data: {
           id: 'action-center.open',
           label: 'Open Action Center',
-          icon: icons.Inbox,
+          icon: icons.MessageQuestion,
           keywords: ['action', 'center', 'inbox', 'approvals', 'questions', 'automation'],
           run: () => openPanel(ctx)
         }

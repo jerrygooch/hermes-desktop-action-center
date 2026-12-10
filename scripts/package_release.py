@@ -16,6 +16,7 @@ import zipfile
 SHIPPING_FILES = (
     'README.md',
     'LICENSE',
+    'plugin.yaml',
     'dashboard/manifest.json',
     'dashboard/plugin_api.py',
     'desktop/plugin.js',

@@ -230,8 +230,13 @@ def _deny_sources() -> frozenset:
 
     Imported lazily from the canonical tuple — a hand-rolled copy here would
     silently drift from the sidebar's set (the exact defect the core fixed).
+    Hermes 1.0 moved the tuple to the storage interface; older gateways keep
+    the former module.
     """
-    from hermes_state_sessions import INTERNAL_LISTING_SOURCES
+    try:
+        from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+    except ImportError:
+        from hermes_state_sessions import INTERNAL_LISTING_SOURCES
 
     return frozenset(INTERNAL_LISTING_SOURCES)
 
@@ -386,9 +391,66 @@ def _inbox_home_key(home) -> str:
 
 
 def _listing_rows(db, limit: int) -> list:
-    """Human-facing ``list_sessions_rich`` rows (most recent first), deny-list applied."""
-    rows = db.list_sessions_rich(source=None, limit=limit, order_by_last_active=True, compact_rows=True)
+    """Human-facing session rows (most recent first), deny-list applied.
+
+    Hermes 1.0 exposes the listing through ``db.sessions``; older gateways
+    keep ``list_sessions_rich`` on the handle itself.
+    """
+    list_rich = getattr(db, "list_sessions_rich", None)
+    if callable(list_rich):
+        rows = list_rich(source=None, limit=limit, order_by_last_active=True, compact_rows=True)
+    else:
+        from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+
+        entries = db.sessions.list_sessions(
+            SessionQuery(order=SessionOrder.LAST_ACTIVE),
+            SessionWindow(limit=limit),
+            compact_rows=True,
+        )
+        rows = [entry.as_list_row() for entry in entries]
     return [row for row in rows if not _denied_source(row)]
+
+
+def _session_row(db, session_key: str) -> dict | None:
+    """One durable session row as the legacy dict shape, across storage APIs."""
+    get_session = getattr(db, "get_session", None)
+    if callable(get_session):
+        return get_session(session_key)
+    record = db.sessions.get(session_key) if db is not None else None
+    return record.as_session_row() if record is not None else None
+
+
+def _meta_get(db, key: str):
+    get_meta = getattr(db, "get_meta", None)
+    return get_meta(key) if callable(get_meta) else db.state_meta.get(key)
+
+
+def _meta_set(db, key: str, value: str) -> None:
+    set_meta = getattr(db, "set_meta", None)
+    if callable(set_meta):
+        set_meta(key, value)
+    else:
+        db.state_meta.set(key, value)
+
+
+def _meta_list(db, prefix: str) -> list[tuple[str, str]]:
+    list_meta_prefix = getattr(db, "list_meta_prefix", None)
+    if callable(list_meta_prefix):
+        return list_meta_prefix(prefix)
+    return [(entry.key, entry.value) for entry in db.state_meta.list_prefix(prefix)]
+
+
+def _messages(db, session_key: str, *, limit: int, latest: bool) -> list[dict]:
+    """Recent persisted transcript rows as the legacy dict shape."""
+    get_messages = getattr(db, "get_messages", None)
+    if callable(get_messages):
+        return get_messages(session_key, limit=limit, latest=latest)
+    from persistence.conversation.messages import TranscriptRead
+
+    rows = db.messages.read_transcript(
+        session_key, TranscriptRead(limit=limit, latest=latest)
+    )
+    return [row.as_wire_row() for row in rows]
 
 
 def _live_sids_for_key(profile_home, session_key: str) -> list[str]:
@@ -458,7 +520,7 @@ def _require_session_row(server, session_key: str, profile: str | None) -> dict:
 def _session_row_from(db, session_key: str) -> dict:
     """``_require_session_row`` against an ALREADY-OPEN handle (redo/dismiss share
     one writable handle for lookup + clear; the gate must not open a second one)."""
-    row = db.get_session(session_key) if db is not None else None
+    row = _session_row(db, session_key) if db is not None else None
     if row is None or _denied_source(row):
         raise _http_error(4001, "session not found")
     return row
@@ -480,7 +542,7 @@ def _live_runtime_binding(live_session_id: str, profile_home, session_key: str,
     server = _server()
     try:
         with server._profile_db({"profile": (profile or "").strip() or None}) as db:
-            row = db.get_session(session_key) if db is not None else None
+            row = _session_row(db, session_key) if db is not None else None
     except Exception:  # noqa: BLE001 - fail closed: an unreadable store never widens the gate
         return None
     if row is None or _denied_source(row):
@@ -733,15 +795,26 @@ def _expired_read_failed(entries) -> bool:
 def _delete_meta(db, key: str) -> None:
     """Drop one ``state_meta`` row.
 
-    Prefers the SessionDB's own ``delete_meta`` (the core PR added it); a
-    gateway that predates it gets the same write through the public
-    ``_write_sql`` path, so Dismiss works on both.
+    Prefers the SessionDB's own ``delete_meta``; Hermes 1.0's state-meta
+    repository has no delete verb, so both it and older handles fall back to an
+    empty-value tombstone, which no expired-request reader parses as a record.
     """
     delete = getattr(db, "delete_meta", None)
     if callable(delete):
         delete(key)
         return
-    db._write_sql("DELETE FROM state_meta WHERE key = ?", (key,))
+    state_meta = getattr(db, "state_meta", None)
+    if state_meta is not None:
+        # The Hermes 1.0 state-meta repository is a typed get/set/prefix API
+        # with no delete verb. A tombstone clears the record for every reader
+        # (an empty value never parses as an expired-request record).
+        state_meta.set(key, "")
+        return
+    set_meta = getattr(db, "set_meta", None)
+    if callable(set_meta):
+        set_meta(key, "")
+        return
+    raise AttributeError("state store exposes no way to clear a key")
 
 
 def record_expired_request(db, session_key: str, payload: dict, outcome: str) -> bool:
@@ -767,7 +840,7 @@ def record_expired_request(db, session_key: str, payload: dict, outcome: str) ->
         "outcome": str(outcome or "unknown")[:40],
     }
     try:
-        db.set_meta(_expired_record_key(session_key, request_id), json.dumps(entry))
+        _meta_set(db, _expired_record_key(session_key, request_id), json.dumps(entry))
         _prune_expired_requests(db, session_key)
     except Exception:  # noqa: BLE001 - request_id is caller-controlled; class-only log
         log.warning("failed to record expired request")
@@ -801,7 +874,7 @@ def load_expired_requests(db, session_key: str) -> list[dict]:
     if db is None or not session_key:
         return []
     try:
-        rows = db.list_meta_prefix(f"{_EXPIRED_PREFIX}{session_key}.")
+        rows = _meta_list(db, f"{_EXPIRED_PREFIX}{session_key}.")
     except Exception as exc:  # noqa: BLE001
         log.debug("expired-request read failed: %s", _safe_error_message(exc))
         return [{"error": _safe_error_message(exc)}]
@@ -821,7 +894,7 @@ def load_expired_request_counts(db) -> tuple[dict[str, int], str | None]:
     if db is None:
         return counts, None
     try:
-        rows = db.list_meta_prefix(_EXPIRED_PREFIX)
+        rows = _meta_list(db, _EXPIRED_PREFIX)
     except Exception as exc:  # noqa: BLE001
         log.debug("expired-request scan failed: %s", _safe_error_message(exc))
         return counts, _safe_error_message(exc)
@@ -840,7 +913,8 @@ def clear_expired_request(db, session_key: str, request_id: str) -> bool:
     if db is None or not session_key or not request_id:
         return False
     key = _expired_record_key(session_key, request_id)
-    if db.get_meta(key) is None:
+    raw = _meta_get(db, key)
+    if raw is None or raw == "":
         return False
     _delete_meta(db, key)
     return True
@@ -1165,7 +1239,7 @@ def _record_from_hook_kwargs(kwargs: dict) -> None:
             if db is None:
                 return
             try:
-                row = db.get_session(session_key)
+                row = _session_row(db, session_key)
             except Exception:  # noqa: BLE001 - a bad read never widens the gate
                 return
             if row is None or _denied_source(row):
@@ -1421,7 +1495,7 @@ def _build_context_excerpt(db, session_key: str) -> dict:
     an unbounded transcript can never be egressed through this path.
     """
     try:
-        rows = db.get_messages(session_key, limit=_CONTEXT_SCAN_LIMIT, latest=True)
+        rows = _messages(db, session_key, limit=_CONTEXT_SCAN_LIMIT, latest=True)
     except Exception as exc:  # noqa: BLE001
         return {
             "available": False,
@@ -1605,7 +1679,7 @@ def _direct_state_control(session_key: str, action: str, profile: str | None) ->
     server = _server()
     row = None
     with server._profile_db({"profile": (profile or "").strip() or None}) as db:
-        row = db.get_session(session_key) if db is not None else None
+        row = _session_row(db, session_key) if db is not None else None
     if row is None or _denied_source(row):
         raise _http_error(4001, "session not found")
 
@@ -1878,7 +1952,7 @@ def action_center_details(session_key: str = "", profile: str = "") -> dict:
         with server._profile_db({"profile": name}) as db:
             if db is None:
                 raise _storage_unavailable()
-            row = db.get_session(key)
+            row = _session_row(db, key)
             if row is None or _denied_source(row):
                 raise _http_error(4001, "Session not found")
             # Same connection as the identity check: one read, no second open, no side
